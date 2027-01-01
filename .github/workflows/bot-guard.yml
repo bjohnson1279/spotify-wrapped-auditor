@@ -132,15 +132,45 @@ jobs:
     name: Fast-Track Auto-Merge
     runs-on: ubuntu-latest
     needs: audit-bot-pr
+    timeout-minutes: 30
     permissions:
+      actions: read
       contents: write
       pull-requests: write
     if: github.event_name == 'pull_request' && (contains(github.actor, 'jules') || contains(github.actor, 'sentinel') || contains(github.actor, 'dependabot') || contains(github.actor, 'bolt') || contains(github.actor, 'palette') || contains(github.head_ref, 'sentinel') || contains(github.head_ref, 'jules') || contains(github.head_ref, 'bolt') || contains(github.head_ref, 'palette'))
     steps:
-      - name: Enable Auto-Merge
+      - name: Wait for CI to pass
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_WORKFLOW: ci.yml
         run: |
-          echo "Enabling squash merge for PR #${{ github.event.pull_request.number }}"
-          # Only use --squash, do NOT use --auto or gh pr review --approve unless branch protection is enforced
-          gh pr merge ${{ github.event.pull_request.number }} -R ${{ github.repository }} --squash || true
+          # Nothing else is guaranteed to stop a merge when CI fails, so find the CI run
+          # for this exact commit, wait for it to finish, and require success.
+          run_id=""
+          for _ in $(seq 1 30); do
+            run_id=$(gh run list --workflow "$CI_WORKFLOW" --event pull_request --commit "$HEAD_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)
+            [ -n "$run_id" ] && break
+            sleep 10
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::No $CI_WORKFLOW run found for $HEAD_SHA. Refusing to merge."
+            exit 1
+          fi
+          # The job's timeout-minutes bounds this loop.
+          until result=$(gh run view "$run_id" --json status,conclusion --jq '"\(.status) \(.conclusion)"') && [ "${result%% *}" = "completed" ]; do
+            sleep 15
+          done
+          if [ "$result" != "completed success" ]; then
+            echo "::error::CI run $run_id ended as '$result'. Refusing to merge."
+            exit 1
+          fi
+
+      - name: Merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
